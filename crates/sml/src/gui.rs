@@ -128,7 +128,7 @@ impl ScraplandEditor {
         // Mode selector
         ui.horizontal(|ui| {
             ui.radio_value(&mut self.console, ConsoleMode::Console, "Console");
-            ui.radio_value(&mut self.console, ConsoleMode::RenderConsole, "Rencer");
+            ui.radio_value(&mut self.console, ConsoleMode::RenderConsole, "Render");
         });
 
         // Input row pinned to the bottom — its height is reserved for us.

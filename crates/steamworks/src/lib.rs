@@ -18,6 +18,16 @@ unsafe extern "C" {
     ) -> *mut CCallbackBase;
 
     pub fn rust_callback_destroy(callback: *mut CCallbackBase);
+
+    pub fn rust_call_result_create(
+        size: i32,
+        api_call: SteamAPICall_t,
+        fn_ptr: Option<
+            extern "C" fn(*mut std::ffi::c_void, bool, SteamAPICall_t),
+        >,
+    ) -> *mut CCallbackBase;
+
+    pub fn rust_call_result_destroy(callback: *mut CCallbackBase);
 }
 
 pub use bindings::*;

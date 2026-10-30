@@ -30,7 +30,19 @@ use windows::Win32::{
 use crate::CStrDisp;
 
 use std::{
-    any::TypeId, backtrace, cell::LazyCell, collections::{BTreeMap, HashMap}, ffi::CString, fmt::{Debug, Formatter}, fs::File, io::{BufWriter, Seek, Write}, ops::ControlFlow, os::raw::{c_char, c_int, c_long, c_void}, path::PathBuf, sync::LazyLock, u32,
+    any::TypeId,
+    backtrace,
+    cell::LazyCell,
+    collections::{BTreeMap, HashMap},
+    ffi::CString,
+    fmt::{Debug, Formatter},
+    fs::File,
+    io::{BufWriter, Seek, Write},
+    ops::ControlFlow,
+    os::raw::{c_char, c_int, c_long, c_void},
+    path::PathBuf,
+    sync::LazyLock,
+    u32,
 };
 
 pub const METH_OLDARGS: c_int = 0x0000; // "old-style" - single tuple argument
@@ -344,17 +356,14 @@ impl MemType {
             }
             MemType::Section(bin, sec) => {
                 buf.write_u8(1).unwrap();
-                buf.write_u8(bin.as_bytes().len().try_into().unwrap())
-                    .unwrap();
+                buf.write_u8(bin.len().try_into().unwrap()).unwrap();
                 buf.write_all(bin.as_bytes()).unwrap();
-                buf.write_u8(sec.as_bytes().len().try_into().unwrap())
-                    .unwrap();
+                buf.write_u8(sec.len().try_into().unwrap()).unwrap();
                 buf.write_all(sec.as_bytes()).unwrap();
             }
             MemType::Module(bin) => {
                 buf.write_u8(2).unwrap();
-                buf.write_u8(bin.as_bytes().len().try_into().unwrap())
-                    .unwrap();
+                buf.write_u8(bin.len().try_into().unwrap()).unwrap();
                 buf.write_all(bin.as_bytes()).unwrap();
             }
         }
@@ -674,7 +683,6 @@ fn do_mem_scan(dump_name: &str) -> Result<()> {
     unsafe { HeapUnlock(heap) }.stack()?;
     return Ok(());
 }
-
 
 pub(crate) const fn func<T: Sized + Copy + 'static, const OFFSET: usize>() -> LazyCell<T> {
     LazyCell::new(|| unsafe { core::mem::transmute_copy::<*mut (), T>(&rva::<()>(OFFSET)) })

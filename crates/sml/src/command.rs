@@ -36,7 +36,7 @@ pub(crate) unsafe extern "C" fn log(level: *const c_char, message: *const c_char
             )
             .is_ok()
             {
-                GetModuleBaseNameA(GetCurrentProcess(), handle, &mut name);
+                GetModuleBaseNameA(GetCurrentProcess(), Some(handle), &mut name);
                 let name = CStr::from_bytes_until_nul(&name)
                     .unwrap_or_default()
                     .to_string_lossy()
@@ -113,7 +113,7 @@ pub unsafe extern "C" fn cmd_plugins(_sml: *const ScrapModLoaderFFI, _cmd: *mut 
 
 #[repr(C)]
 #[derive(Debug)]
-struct ServerEntry {
+pub(crate) struct ServerEntry {
     magic: u16,
     version: u16,
     port: u16,
@@ -125,30 +125,59 @@ struct ServerEntry {
     map: [u8; 32],
 }
 
+const fn fixed_bytes<const N: usize>(s: &str) -> [u8; N] {
+    let src = s.as_bytes();
+    assert!(src.len() <= N, "string too long for buffer");
+    let mut out = [0u8; N];
+    let mut i = 0;
+    while i < src.len() {
+        out[i] = src[i];
+        i += 1;
+    }
+    out
+}
+
+use libc::sockaddr;
+// TODO:
+// - Create Steam Lobby when hosting game
+// - Listen to lobby events
+// - handle networking stuff™
+// - virtual IPs 240.0.0.0/24
+
+fn create_lobby() {
+    use steam::STEAM;
+    use steamworks::ELobbyType;
+    let steam = &*STEAM;
+    unsafe {dbg!(steam.api.SteamAPI_ISteamMatchmaking_CreateLobby(
+        steam.mm.addr() as isize,
+        ELobbyType::k_ELobbyTypeFriendsOnly,
+        8
+    ))};
+}
+
+
 #[unsafe(no_mangle)]
 #[allow(clippy::missing_safety_doc)]
 pub unsafe extern "C" fn cmd_nethack(_sml: *const ScrapModLoaderFFI, _cmd: *mut c_char) -> bool {
     type OnNetBrowseCallback =
         unsafe extern "C" fn(addr: *const u8, port: u32, entry: *const ServerEntry, ping: u32);
-    let func: OnNetBrowseCallback = std::mem::transmute(rva::<()>(0x18e460));
-    const NAME: [u8; 32] = *b"Test Server :)\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0";
-    const MODE: [u8; 16] = *b"et\0\0\0\0\0\0\0\0\0\0\0\0\0\0";
-    const MAP: [u8; 32] = *b"TEST\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0";
-    for n in 0..1024 {
-        const ADDR: &[u8] = b"STEAM:1234\0";
-        let test = ServerEntry {
-            magic: 0xceba,
-            version: 0x101,
-            port: 31337,
-            max_players: 0xffff,
-            num_players: 0xffff,
-            flags: 0xff,
-            name: NAME,
-            mode: MODE,
-            map: MAP,
-        };
-        func(ADDR.as_ptr(), test.port as u32, &test, n);
-    }
-
+    let on_net_browse_callback: OnNetBrowseCallback = std::mem::transmute(rva::<()>(0x18e460));
+    const NAME: [u8; 32] = fixed_bytes("[Steam] Test Server :)");
+    const MODE: [u8; 16] = fixed_bytes("FlagHunt");
+    const MAP: [u8; 32] = fixed_bytes("FZ");
+    const ADDR: &[u8] = b"{123412345123}\0";
+    create_lobby();
+    let test = ServerEntry {
+        magic: 0xceba,
+        version: 0x101,
+        port: 0,
+        max_players: 0x7fff,
+        num_players: 0x7fff,
+        flags: 0xff,
+        name: NAME,
+        mode: MODE,
+        map: MAP,
+    };
+    on_net_browse_callback(ADDR.as_ptr(), test.port as u32, &test, 0);
     true
 }

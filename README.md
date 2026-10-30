@@ -140,7 +140,6 @@ end)
 - If the module cannot be read or the patched source fails to compile, SML logs the error and falls back to the stock `.pyc`.
 - Patched source must use **Python 1.5.2** syntax (no `True`/`False`, list comprehensions, `except E as e`, or f-strings).
 
-
 ### Python
 
 `boot.py` is injected at `Py_Initialize` (currently empty), then `py_init` is called on every plugin. `util.slm` installs an `SML` module providing:

@@ -8,7 +8,7 @@ use pelite::{
     pe32::PeView,
 };
 use retour::RawDetour;
-use sml_types::{CStrDisp, ScrapModLoaderFFI};
+use sml_types::{CStrDisp, ScrapModLoaderFFI, python::PyObject};
 use std::{
     collections::HashMap,
     ffi::{CStr, CString, c_char},
@@ -18,20 +18,24 @@ use std::{
 use tracing::*;
 
 const SAFE_MODULES: &[&str] = &[
-    "string",
-    "table",
-    "math",
-    "bit",
-    "os.time",
-    "os.date",
-    "os.difftime",
-    "os.clock",
-    "_VERSION",
-    "pairs",
-    "ipairs",
-    "error",
-    "tostring",
+    "string", "table", "math", "bit", "_VERSION", "pairs", "ipairs", "error", "tostring",
 ];
+
+struct PyObj(*const PyObject);
+
+impl std::ops::Deref for PyObj {
+    type Target = *const PyObject;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl LuaUserData for PyObj {
+    fn add_methods<M: LuaUserDataMethods<Self>>(methods: &mut M) {
+        // TODO string, repr, getattr (convert pyvalues to string)
+    }
+}
 
 #[derive(Debug)]
 struct Detour {
@@ -42,10 +46,8 @@ struct Detour {
     table: LuaTable,
 }
 
-// TODO: pelite based memory scanner
-
 impl Detour {
-    fn get_handle(&self) -> DetourHandle {
+    fn handle(&self) -> DetourHandle {
         DetourHandle {
             original_addr: self.original_addr,
             target_addr: self.target_addr,
@@ -58,7 +60,7 @@ impl Detour {
 struct Patcher {
     name: Option<String>,
     path: Option<String>,
-    patch: LuaFunction
+    patch: LuaFunction,
 }
 
 #[derive(Default, Debug)]
@@ -78,7 +80,6 @@ impl std::ops::Deref for LuaPatchers {
     }
 }
 
-
 #[derive(Default, Debug)]
 struct LuaHooks(HashMap<usize, Vec<Detour>>);
 
@@ -96,82 +97,85 @@ impl std::ops::Deref for LuaHooks {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, mlua::UserData)]
 struct DetourHandle {
+    #[lua(skip)]
     original_addr: usize,
+    #[lua(skip)]
     target_addr: usize,
+    #[lua(skip)]
     signature: String,
 }
 
-impl LuaUserData for DetourHandle {
-    fn add_methods<M: LuaUserDataMethods<Self>>(methods: &mut M) {
-        methods.add_meta_method(
-            LuaMetaMethod::ToString,
-            |_: &Lua, this: &Self, (): ()| -> LuaResult<String> {
-                Ok(format!(
-                    "Hook[{:08x} -> {:08x}|{}]",
-                    this.original_addr, this.target_addr, this.signature
-                ))
-            },
-        );
-        methods.add_function(
-            "get",
-            |l: &Lua, (addr, target): (usize, usize)| -> LuaResult<Option<Self>> {
-                let mut hooks = l
-                    .app_data_mut::<LuaHooks>()
-                    .ok_or_else(|| LuaError::runtime("LuaHooks not initialized!"))?;
-                let chain = hooks
-                    .get_mut(&addr)
-                    .ok_or_else(|| LuaError::runtime("Hook not found!!"))?;
-                let res = chain
-                    .iter()
-                    .find(|d| d.target_addr == target)
-                    .map(|d| d.get_handle());
-                Ok(res)
-            },
-        );
+#[mlua::userdata_impl]
+impl DetourHandle {
+    #[lua(meta, infallible)]
+    fn __tostring(&self) -> String {
+        format!(
+            "Hook[{:08x} -> {:08x}|{}]",
+            self.original_addr, self.target_addr, self.signature
+        )
+    }
 
-        methods.add_method_once("unhook", |l: &Lua, this: Self, _: ()| -> LuaResult<bool> {
-            let mut hooks = l
-                .app_data_mut::<LuaHooks>()
-                .ok_or_else(|| LuaError::runtime("LuaHooks not initialized!"))?;
+    fn get(l: &Lua, addr: usize, target: usize) -> LuaResult<Option<Self>> {
+        let hooks = l
+            .app_data_ref::<LuaHooks>()
+            .ok_or_else(|| LuaError::runtime("LuaHooks not initialized!"))?;
 
-            let (removed, became_empty) = {
-                let chain = hooks
-                    .get_mut(&this.original_addr)
-                    .ok_or_else(|| LuaError::runtime("Hook not found!"))?;
+        let chain = hooks
+            .get(&addr)
+            .ok_or_else(|| LuaError::runtime("Hook not found!!"))?;
 
-                for h in chain.iter_mut().rev() {
-                    let _ = unsafe { h.detour.disable() };
-                }
+        Ok(chain
+            .iter()
+            .find(|d| d.target_addr == target)
+            .map(|d| d.handle()))
+    }
 
-                let removed: Vec<Detour> = chain
-                    .extract_if(.., |d| d.target_addr == this.target_addr)
-                    .collect();
-                for hit in &removed {
-                    if let Ok(cb) = hit.table.get::<LuaAnyUserData>("detour")
-                        && let Err(e) = cb.call_method::<()>("free", ())
-                    {
-                        tracing::error!("unhook: failed to free FFI callback: {e}");
-                    }
-                    let _ = hit.table.set("detour", LuaValue::Nil);
-                    let _ = hit.table.set("original", LuaValue::Nil);
-                    let _ = hit.table.set("callback", LuaValue::Nil);
-                }
+    fn unhook(self, l: &Lua) -> LuaResult<bool> {
+        let mut hooks = l
+            .app_data_mut::<LuaHooks>()
+            .ok_or_else(|| LuaError::runtime("LuaHooks not initialized!"))?;
 
-                for h in chain.iter_mut() {
-                    let _ = unsafe { h.detour.enable() };
-                }
+        let (removed, became_empty) = {
+            let chain = hooks
+                .get_mut(&self.original_addr)
+                .ok_or_else(|| LuaError::runtime("Hook not found!"))?;
 
-                (removed, chain.is_empty())
-            };
-            if became_empty {
-                hooks.remove(&this.original_addr);
+            for h in chain.iter_mut().rev() {
+                let _ = unsafe { h.detour.disable() };
             }
-            drop(removed);
 
-            Ok(true)
-        });
+            let removed: Vec<Detour> = chain
+                .extract_if(.., |d| d.target_addr == self.target_addr)
+                .collect();
+
+            for hit in &removed {
+                if let Ok(cb) = hit.table.get::<LuaAnyUserData>("detour")
+                    && let Err(e) = cb.call_method::<()>("free", ())
+                {
+                    tracing::error!("unhook: failed to free FFI callback: {e}");
+                }
+
+                let _ = hit.table.set("detour", LuaValue::Nil);
+                let _ = hit.table.set("original", LuaValue::Nil);
+                let _ = hit.table.set("callback", LuaValue::Nil);
+            }
+
+            for h in chain.iter_mut() {
+                let _ = unsafe { h.detour.enable() };
+            }
+
+            (removed, chain.is_empty())
+        };
+
+        if became_empty {
+            hooks.remove(&self.original_addr);
+        }
+
+        drop(removed);
+
+        Ok(true)
     }
 }
 
@@ -193,13 +197,27 @@ impl LuaState {
         let hook_env = env.clone();
         let g = lua.globals();
         let ffi_str = g.get_path::<LuaFunction>("ffi.string")?;
-        env.set("cstr", ffi_str)?;
         for &m in SAFE_MODULES {
-            env.set(m, g.get_path::<LuaValue>(m)?)?;
+            let value = g.get_path::<LuaValue>(m)?;
+            let parts: Vec<&str> = m.split('.').collect();
+            let (last, prefix) = parts.split_last().expect("non-empty SAFE_MODULES entry");
+            let mut target = env.clone();
+            for part in prefix {
+                target = match target.get::<LuaValue>(*part)? {
+                    LuaValue::Table(t) => t,
+                    _ => {
+                        let t = lua.create_table()?;
+                        target.set(*part, t.clone())?;
+                        t
+                    }
+                };
+            }
+            target.set(*last, value)?;
         }
-
+        env.set("cstr", ffi_str)?;
         env.set("_G", env.clone())?;
         env.set("print", lua.create_function(Self::lua_print)?)?;
+        env.set("dbg", lua.create_function(Self::lua_debug)?)?;
         env.set(
             "hook",
             lua.create_function(move |lua, args: (usize, String, LuaFunction)| {
@@ -212,6 +230,7 @@ impl LuaState {
         )?;
         env.set("scan", lua.create_function(Self::lua_scan)?)?;
         env.set("patch_python", lua.create_function(Self::lua_patch_python)?)?;
+        println!("{env:#?}");
         lua.set_app_data(EnvStore(env.clone()));
         Ok(LuaState { lua, env })
     }
@@ -230,16 +249,16 @@ impl LuaState {
         Ok(ret)
     }
 
-    fn lua_patch_python(
-        lua: &Lua,
-        (matcher, patcher): (LuaTable, LuaFunction)
-    ) -> LuaResult<()> {
+    fn lua_patch_python(lua: &Lua, (matcher, patcher): (LuaTable, LuaFunction)) -> LuaResult<()> {
         let name = matcher.get::<Option<String>>("name")?;
         let path = matcher.get::<Option<String>>("path")?;
         if name.is_none() && path.is_none() {
-            return Err(LuaError::runtime("need at least one of: name or path matchers"));
+            return Err(LuaError::runtime(
+                "need at least one of: name or path matchers",
+            ));
         }
-        let mut patchers = lua.app_data_mut::<LuaPatchers>()
+        let mut patchers = lua
+            .app_data_mut::<LuaPatchers>()
             .ok_or_else(|| LuaError::runtime("LuaPatchers not initialized!"))?;
         patchers.push(Patcher {
             name,
@@ -298,7 +317,6 @@ impl LuaState {
             .call::<()>(tramp)?;
         state.set("set_original", LuaValue::Nil)?;
 
-
         unsafe { raw.enable() }
             .map_err(|e| LuaError::runtime(format!("RawDetour::enable: {e}")))?;
 
@@ -309,7 +327,7 @@ impl LuaState {
             signature,
             table: state,
         };
-        let handle = detour.get_handle();
+        let handle = detour.handle();
 
         lua.app_data_mut::<LuaHooks>()
             .ok_or_else(|| LuaError::runtime("LuaHooks not initialized!"))?
@@ -319,6 +337,17 @@ impl LuaState {
 
         Ok(handle)
     }
+
+    fn lua_debug(_: &Lua, vals: LuaMultiValue) -> LuaResult<()> {
+        let message = vals
+            .iter()
+            .map(|v| format!("{v:#?}"))
+            .collect::<Vec<_>>()
+            .join("\t");
+        hooks::cprint(0x0000ff, &format!("[Lua] {message}\n"));
+        Ok(())
+    }
+
     fn lua_print(_: &Lua, vals: LuaMultiValue) -> LuaResult<()> {
         let message = vals
             .iter()
@@ -338,8 +367,7 @@ impl LuaState {
         self.lua.set_hook(
             LuaHookTriggers::new().every_nth_instruction(1000),
             move |_, debug| {
-                if t_start.elapsed() > TIMEOUT {
-                    // 1. Grab function metadata
+                if t_start.elapsed().as_secs_f64() > TIMEOUT.as_secs_f64() {
                     let info = debug.function().info();
                     let func_name = info.name.as_deref().unwrap_or("<anonymous>");
                     let source = info.short_src.unwrap_or_else(|| "<unknown>".to_owned());
@@ -348,7 +376,6 @@ impl LuaState {
                         .map(|l| l.to_string())
                         .unwrap_or_else(|| "?".to_owned());
 
-                    // 2. Format a descriptive message
                     let msg = format!(
                         "Lua execution timed out after {:.2}s — function '{}' at {}:{}",
                         t_start.elapsed().as_secs_f64(),
@@ -389,23 +416,30 @@ impl LuaState {
             let mut code = code.to_owned();
             let g = lua.globals();
             let string_find = g.get_path::<LuaFunction>("string.find")?;
-            let patchers = lua.app_data_ref::<LuaPatchers>().ok_or_else(|| LuaError::runtime("LuaHooks not initialized!"))?;
+            let patchers = lua
+                .app_data_ref::<LuaPatchers>()
+                .ok_or_else(|| LuaError::runtime("LuaHooks not initialized!"))?;
             for patcher in patchers.iter() {
                 let mut matched = false;
                 if let Some(name_pat) = patcher.name.as_ref() {
-                    let name_match = string_find.call::<(Option<i64>,Option<i64>)>((name, name_pat.as_str(),))?;
+                    let name_match = string_find
+                        .call::<(Option<i64>, Option<i64>)>((name, name_pat.as_str()))?;
                     matched |= name_match.0.is_some();
                     matched |= name_match.1.is_some();
                 }
                 if let Some(path_pat) = patcher.path.as_ref() {
-                    let path_match = string_find.call::<(Option<i64>,Option<i64>)>((path, path_pat.as_str()))?;
+                    let path_match = string_find
+                        .call::<(Option<i64>, Option<i64>)>((path, path_pat.as_str()))?;
                     matched |= path_match.0.is_some();
                     matched |= path_match.1.is_some();
                 }
                 if matched {
                     let code_len = code.len();
                     info!("{patchers:?} fired for {name}@{path} ({code_len})");
-                    code = patcher.patch.call::<Option<String>>((name, path, code.as_str()))?.unwrap_or_default();
+                    code = patcher
+                        .patch
+                        .call::<Option<String>>((name, path, code.as_str()))?
+                        .unwrap_or_default();
                 }
             }
             Ok(code.to_owned())
@@ -442,9 +476,9 @@ pub unsafe extern "C" fn cmd_lua(_sml: *const ScrapModLoaderFFI, cmd: *mut c_cha
         return true;
     }
     let state = S_LUA.read();
-    match state.run(cmd).and_then(|r| r.to_string()) {
-        Ok(res) => hooks::cprint(0x0000ff, &format!("[Lua] {res}\n")),
-        Err(err) => hooks::cprint(0xff0000, &format!("[Lua] {err}\n")),
+    match state.run(cmd) {
+        Ok(res) => hooks::cprint(0x0000ff, &format!("[Lua] {res:#?}\n")),
+        Err(err) => hooks::cprint(0xff0000, &format!("[Lua] {err:#?}\n")),
     }
     // state.gc();
     true

@@ -1,3 +1,5 @@
+use crate::command::ServerEntry;
+
 use super::*;
 use anyhow::anyhow;
 use encoding::{DecoderTrap, EncoderTrap, Encoding, all::WINDOWS_1252};
@@ -67,6 +69,49 @@ pub(crate) fn initialize_hooks() -> Result<()> {
         (install)()?;
     }
     Ok(())
+}
+
+
+extern "C" fn on_lobby_created(param: *mut c_void) {
+    use steamworks::*;
+    use steam::STEAM;
+    if param.is_null() {
+        return;
+    }
+    let st = &*STEAM;
+    let event = unsafe { &*(param as *const LobbyCreated_t) };
+    if event.m_eResult==EResult::k_EResultOK {
+        let lobby_id = CSteamID {
+            m_steamid: CSteamID_SteamID_t {
+                m_unAll64Bits: event.m_ulSteamIDLobby
+            },
+        };
+        dbg!(event.m_ulSteamIDLobby);
+        dbg!(unsafe { st.api.SteamAPI_ISteamMatchmaking_SetLobbyData(st.mm as _, lobby_id, c"Name".as_ptr(), c"Test".as_ptr()) });
+    }
+}
+
+
+#[sml_hook(0x1a7a30,C)]
+#[instrument(ret)]
+unsafe fn init_steam(flag: u8) -> bool {
+    use steamworks::*;
+    let ret = original(flag);
+    if !ret {
+        return ret;
+    }
+
+    let st = &*steam::STEAM;
+    let callback = rust_callback_create(
+        size_of::<LobbyGameCreated_t>() as i32,
+        false,
+        Some(on_lobby_created),
+    );
+    if callback.is_null() {
+        error!("Failed to allocate callback")
+    }
+    st.api.SteamAPI_RegisterCallback(callback, LobbyCreated_t_k_iCallback.0);
+    return ret;
 }
 
 #[sml_hook(0x20c130, C)]
@@ -252,7 +297,6 @@ impl<'a> std::ops::Deref for cFilePack<'a> {
 Py_CompileString
 PyImport_ExecCodeModuleEx
 Py_DECREF
-
 */
 
 fn make_module(name: &str, code: &str, file: &str) -> Option<NonNull<PyObject>> {
@@ -267,7 +311,7 @@ fn make_module(name: &str, code: &str, file: &str) -> Option<NonNull<PyObject>> 
         let c_name = CString::new(name).ok()?;
         let mut code = code.replace('\r', "").trim_end().to_owned();
         code.push('\n');
-    
+
         let mut code = s2b(&code).ok()?;
         if let Some(pos) = code.iter().position(|&b| b == 0) {
             let line = 1 + code[..pos].iter().filter(|&&b| b == b'\n').count();
@@ -317,7 +361,7 @@ fn s2b(s: &str) -> Result<Vec<u8>> {
 
 fn read_file(path: &str) -> Result<String> {
     unsafe {
-        let c_path = CString::new(path.to_string().replace(".pyc", ".py"))?;
+        let c_path = CString::new(path)?;
         let mut fh = cFilePack::default();
         (fh.open)(&mut fh, c_path.as_ptr(), 1);
         let size = (fh.get_size)(&mut fh);
@@ -329,10 +373,18 @@ fn read_file(path: &str) -> Result<String> {
     }
 }
 
+
+#[sml_hook(0x18efd0, C)]
+fn make_server_entry(ent: &mut ServerEntry) {
+    original(ent);
+    dbg!(ent);
+}
+
+
 #[sml_hook(0x192f90, C)]
 fn preload_library(name: CStrDisp, path: CStrDisp) {
     println!("[PRELOAD] {name} {path}");
-    if let Ok(code) = read_file(&path.to_string()) {
+    if let Ok(code) = read_file(&path.to_string().replace(".pyc", ".py")) {
         let name = name.to_string();
         let path = path.to_string().replace(".pyc", ".py");
         let res = match crate::lua::patch_file(&name, &path, &code) {

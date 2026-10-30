@@ -9,7 +9,7 @@ use pelite::{
 use region::Protection;
 use retour::RawDetour;
 use sml_hook_macros::hook as sml_hook;
-use sml_types::ScrapModLoaderFFI;
+use sml_types::{CStrDisp, ScrapModLoaderFFI};
 use std::{
     arch::naked_asm,
     backtrace,
@@ -56,6 +56,7 @@ mod command;
 mod gui;
 mod hooks;
 mod lua;
+mod steam;
 
 // TODO: MLua
 // TODO: Steamworks callbacks
@@ -314,7 +315,6 @@ fn rva_copy<T: Copy>(addr: usize) -> T {
     }
 }
 
-
 pub(crate) fn write_rva<T>(addr: usize, val: T) -> Result<()> {
     let p = rva::<T>(addr);
     unsafe {
@@ -412,7 +412,11 @@ unsafe extern "system" fn handler(info: *mut EXCEPTION_POINTERS) -> i32 {
                 let base = m.addr();
                 let mut name = [0u8; 1024];
                 let n = unsafe {
-                    GetModuleBaseNameA(GetCurrentProcess(), HMODULE(base as isize), &mut name)
+                    GetModuleBaseNameA(
+                        GetCurrentProcess(),
+                        Some(HMODULE(base as *mut c_void)),
+                        &mut name,
+                    )
                 } as usize;
                 let name = if n == 0 || n > name.len() {
                     "<unknown>".to_owned()
@@ -537,7 +541,9 @@ unsafe extern "system" fn entry_point(_peb: *const PEB) -> usize {
             error!("Error loading plugin directory: {err}");
         }
     }
-    let lib_self = libloading::os::windows::Library::from_raw(handle_to_self().unwrap().0).into();
+    let lib_self =
+        libloading::os::windows::Library::from_raw(handle_to_self().unwrap().0.addr() as isize)
+            .into();
     plugin_map.insert("".to_owned(), lib_self);
     // unlock before calling entry point!
     drop(plugin_map);
@@ -554,58 +560,77 @@ fn pre_oep() {
     gui::spawn();
 }
 
-extern "C" fn on_overlay_activated(param: *mut c_void) {
+extern "C" fn on_lobby_created(param: *mut c_void) {
     use steamworks::*;
     if param.is_null() {
         return;
     }
-    let event = unsafe { &*(param as *const GameOverlayActivated_t) };
-    println!("Overlay active: {}", event.m_bActive != 0);
+    let event = unsafe { &*(param as *const LobbyCreated_t) };
+    dbg!(
+        event.m_eResult,
+        event.m_ulSteamIDLobby,
+    );
+}
+
+use steamworks::CSteamID;
+
+fn steam_id(id: u64) -> CSteamID {
+    unsafe { std::mem::transmute::<u64, CSteamID>(id) }
+}
+
+fn steam_id64(id: CSteamID) -> u64 {
+    unsafe { std::mem::transmute::<CSteamID, u64>(id) }
 }
 
 #[unsafe(no_mangle)]
 #[allow(clippy::missing_safety_doc)]
-pub unsafe extern "C" fn cmd_steam(_sml: *const ScrapModLoaderFFI, _cmd: *mut c_char) -> bool {
+pub unsafe extern "C" fn cmd_steam(_sml: *const ScrapModLoaderFFI, args: *mut c_char) -> bool {
     let res: Result<()> = (|| unsafe {
         use steamworks::*;
-        let lib = libloading::os::windows::Library::open_already_loaded("steam_api.dll")?;
-        let api = SteamApi::from_library(lib)?;
-        let client = api.SteamInternal_CreateInterface(c"SteamClient017".as_ptr().cast()) as isize;
-        let user = api.SteamAPI_GetHSteamUser();
-        let pipe = api.SteamAPI_GetHSteamPipe();
-        let mm = api.SteamAPI_ISteamClient_GetISteamMatchmaking(
-            client,
-            user,
-            pipe,
-            c"SteamMatchMaking009".as_ptr(),
-        );
-        let utils =
-            api.SteamAPI_ISteamClient_GetISteamUtils(client, pipe, c"SteamUtils009".as_ptr());
-        let net = api.SteamAPI_ISteamClient_GetISteamNetworking(
-            client,
-            user,
-            pipe,
-            c"SteamNetworking005".as_ptr(),
-        );
-        dbg!(client, user, pipe, mm, utils, net);
+        let st = &steam::STEAM;
         let steamid = CSteamID {
             m_steamid: CSteamID_SteamID_t {
-                m_unAll64Bits: 76561198154176126,
+                m_unAll64Bits: format!("{}", CStrDisp::from_ptr(args))
+                    .parse()
+                    .unwrap_or_else(|e| {
+                        warn!("Failed to parse SteamID64: {e}, defaulting to loopback");
+                        st.me
+                    }),
             },
         };
         let data = b"Hello World!";
-        let res = api.SteamAPI_ISteamNetworking_SendP2PPacket(net as isize, steamid, data.as_ptr().cast(), data.len().try_into()?, EP2PSend::k_EP2PSendReliable, 0);
+        let res = st.api.SteamAPI_ISteamNetworking_SendP2PPacket(
+            st.net as isize,
+            steamid,
+            data.as_ptr().cast(),
+            data.len().try_into()?,
+            EP2PSend::k_EP2PSendReliable,
+            0,
+        );
         dbg!(res);
-        // let callback = rust_callback_create(
-        //     size_of::<GameOverlayActivated_t>() as i32,
-        //     false,
-        //     Some(on_overlay_activated),
-        // );
-        // if callback.is_null() {
-        //     error!("Failed to allocate callback")
-        // }
-        // api.SteamAPI_RegisterCallback(callback, GameOverlayActivated_t_k_iCallback.0);
-
+        for _ in 0..100 {
+            let mut size = 0;
+            if st.api.SteamAPI_ISteamNetworking_IsP2PPacketAvailable(st.net as _, &mut size, 0) {
+                let mut data = vec![0u8; size as usize];
+                let mut bytes_read = 0u32;
+                let mut sender = 0u64;
+                let success = st.api.SteamAPI_ISteamNetworking_ReadP2PPacket(
+                    st.net as _,
+                    data.as_mut_ptr().cast(),
+                    size,
+                    &mut bytes_read,
+                    ((&mut sender) as *mut u64) as *mut CSteamID,
+                    0,
+                );
+                if success {
+                    dbg!(data);
+                    dbg!(sender);
+                    dbg!(bytes_read);
+                    break;
+                }
+            };
+            std::thread::sleep(Duration::from_millis(100));
+        }
         Ok(())
     })();
     return dbg!(res).is_ok();

@@ -1,14 +1,17 @@
 #![feature(exit_status_error)]
 use std::{
-    collections::HashMap, path::{Path, PathBuf}, process::{Command as ProcCommand, Stdio}, time::Instant,
+    collections::HashMap,
+    path::{Path, PathBuf},
+    process::{Command as ProcCommand, Stdio},
+    time::Instant,
 };
 
 use cargo_metadata::{Message, Package, PackageId};
 use clap::{Args, Parser};
 use color_eyre::{eyre::bail, install, Result};
+use human_repr::*;
 use serde::Deserialize;
 use tracing::*;
-use human_repr::*;
 
 const APP_ID: u32 = 897610;
 const BUILD_ID: u64 = 7863744;
@@ -123,7 +126,11 @@ fn build_sml(args: &BuildArgs) -> Result<()> {
         bail!("Failed to build modloader!");
     };
 
-    info!("Built modloader and {} plugin(s) in {}", mods.len(), t_start.elapsed().human_duration());
+    info!(
+        "Built modloader and {} plugin(s) in {}",
+        mods.len(),
+        t_start.elapsed().human_duration()
+    );
 
     if args.run || args.install {
         let Some((app, lib)) = steamlocate::locate()?.find_app(APP_ID)? else {
