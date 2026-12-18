@@ -51,5 +51,6 @@ serde = { version = "1.0.229", features = ["derive"] }
 fs-err = "^3.3"
 encoding = "0.2.33"
 libc = "0.2.191"
+bytemuck = { version = "1.25.2", features = ["derive"] }
 
 # hexpatch-keystone = { version = "0.9.4", features = ["build_keystone_cmake"] }

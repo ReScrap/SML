@@ -1,13 +1,18 @@
-use crate::command::ServerEntry;
-
 use super::*;
 use anyhow::anyhow;
+use bytemuck::{Pod, Zeroable};
 use encoding::{DecoderTrap, EncoderTrap, Encoding, all::WINDOWS_1252};
 use rhexdump::rhexdump;
 use sml_types::{CStrDisp, python::PyObject};
 use std::{
+    cell::LazyCell,
     ffi::{CStr, CString, c_char, c_int},
     ptr::NonNull,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, AtomicUsize},
+    },
+    time::Instant,
 };
 use tracing::info;
 use windows::{Win32::Foundation::HWND, core::imp::HANDLE};
@@ -71,28 +76,36 @@ pub(crate) fn initialize_hooks() -> Result<()> {
     Ok(())
 }
 
-
 extern "C" fn on_lobby_created(param: *mut c_void) {
-    use steamworks::*;
     use steam::STEAM;
+    use steamworks::*;
     if param.is_null() {
         return;
     }
     let st = &*STEAM;
     let event = unsafe { &*(param as *const LobbyCreated_t) };
-    if event.m_eResult==EResult::k_EResultOK {
+    if event.m_eResult == EResult::k_EResultOK {
         let lobby_id = CSteamID {
             m_steamid: CSteamID_SteamID_t {
-                m_unAll64Bits: event.m_ulSteamIDLobby
+                m_unAll64Bits: event.m_ulSteamIDLobby,
             },
         };
-        dbg!(event.m_ulSteamIDLobby);
-        dbg!(unsafe { st.api.SteamAPI_ISteamMatchmaking_SetLobbyData(st.mm as _, lobby_id, c"Name".as_ptr(), c"Test".as_ptr()) });
+        let data = &SERVER_ENTRY.read();
+        let entry: &ServerEntry = data;
+        let raw_data: String = bytemuck::bytes_of(entry).iter().map(|v| format!("{v:02x}")).collect();
+        let raw_data = CString::from_str(&raw_data).unwrap();
+        dbg!(unsafe {
+            st.api.SteamAPI_ISteamMatchmaking_SetLobbyData(
+                st.mm as _,
+                lobby_id,
+                c"_server_entry".as_ptr(),
+                raw_data.as_ptr(),
+            )
+        });
     }
 }
 
-
-#[sml_hook(0x1a7a30,C)]
+#[sml_hook(0x1a7a30, C)]
 #[instrument(ret)]
 unsafe fn init_steam(flag: u8) -> bool {
     use steamworks::*;
@@ -103,14 +116,15 @@ unsafe fn init_steam(flag: u8) -> bool {
 
     let st = &*steam::STEAM;
     let callback = rust_callback_create(
-        size_of::<LobbyGameCreated_t>() as i32,
+        size_of::<LobbyCreated_t>() as i32,
         false,
         Some(on_lobby_created),
     );
     if callback.is_null() {
         error!("Failed to allocate callback")
     }
-    st.api.SteamAPI_RegisterCallback(callback, LobbyCreated_t_k_iCallback.0);
+    st.api
+        .SteamAPI_RegisterCallback(callback, LobbyCreated_t_k_iCallback.0);
     return ret;
 }
 
@@ -372,7 +386,11 @@ fn read_file(path: &str) -> Result<String> {
         b2s(&buffer).inspect_err(|e| error!("{e}"))
     }
 }
-
+#[sml_hook(0x20cd40, thiscall)]
+// #[instrument(ret)]
+fn tick(app: *const ()) -> u32 {
+    original(app)
+}
 
 #[sml_hook(0x18efd0, C)]
 fn make_server_entry(ent: &mut ServerEntry) {
@@ -380,6 +398,117 @@ fn make_server_entry(ent: &mut ServerEntry) {
     dbg!(ent);
 }
 
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Pod, Zeroable, Default)]
+pub(crate) struct ServerEntry {
+    magic: u16,
+    version: u16,
+    port: u16,
+    max_players: u16,
+    num_players: u16,
+    flags: u8,
+    name: [u8; 32],
+    mode: [u8; 16],
+    map: [u8; 32],
+    _pad: u8,
+}
+
+const fn fixed_bytes<const N: usize>(s: &str) -> [u8; N] {
+    let src = s.as_bytes();
+    assert!(src.len() <= N, "string too long for buffer");
+    let mut out = [0u8; N];
+    let mut i = 0;
+    while i < src.len() {
+        out[i] = src[i];
+        i += 1;
+    }
+    out
+}
+
+use libc::sockaddr;
+// TODO:
+// - Create Steam Lobby when hosting game
+// - Listen to lobby events
+// - handle networking stuff™
+// - virtual IPs 240.0.0.0/24
+
+static SERVER_ENTRY: RwLock<ServerEntry> = RwLock::new(unsafe { std::mem::zeroed() });
+
+#[sml_hook(0x20c800, thiscall)]
+#[instrument(ret)]
+fn load_level(this: *const (), level_path: CStrDisp) {
+    use steam::STEAM;
+    use steamworks::ELobbyType;
+    original(this, level_path);
+    let net_flags = this.byte_add(0x30).cast::<u32>().read();
+    if net_flags & 2 == 0 {
+        return;
+    } // bit1 = server; skip SP / client loads
+    let mut entry: ServerEntry = std::mem::zeroed();
+    let make_entry: unsafe extern "C" fn(*mut ServerEntry) =
+        std::mem::transmute(rva::<()>(0x18efd0));
+    make_entry(&mut entry);
+    let server_entry = &SERVER_ENTRY;
+    let mut shared_entry = server_entry.write();
+    *shared_entry = entry;
+    let steam = &*STEAM;
+    unsafe {
+        dbg!(steam.api.SteamAPI_ISteamMatchmaking_CreateLobby(
+            steam.mm.addr() as isize,
+            ELobbyType::k_ELobbyTypePublic,
+            entry.max_players.into()
+        ))
+    };
+    return;
+}
+
+#[repr(u32)]
+#[derive(Debug, Eq, PartialEq)]
+enum NetMode {
+    None,
+    Master,
+    Client,
+    Browse,
+}
+
+#[sml_hook(0x18e3c0, C)]
+fn init_net_browser(port: u32, host: CStrDisp) -> u32 {
+    DID_SERVERS.store(false, std::sync::atomic::Ordering::Relaxed);
+    original(port, host)
+}
+
+static DID_SERVERS: AtomicBool = AtomicBool::new(false);
+
+#[sml_hook(0x18f890, C)]
+fn recv_pkt(buffer: *mut u8, size: *mut isize) {
+    let net_mode = rva::<NetMode>(0x466a60).read();
+    if net_mode == NetMode::Browse && !DID_SERVERS.swap(true, std::sync::atomic::Ordering::Relaxed)
+    {
+        type OnNetBrowseCallback =
+            unsafe extern "C" fn(addr: *const u8, port: u32, entry: *const ServerEntry, ping: u32);
+        let on_net_browse_callback: OnNetBrowseCallback = std::mem::transmute(rva::<()>(0x18e460));
+        const NAME: [u8; 32] = fixed_bytes("[Steam] Test Server :)");
+        const MODE: [u8; 16] = fixed_bytes("FlagHunt");
+        const MAP: [u8; 32] = fixed_bytes("FZ");
+        const ADDR: &[u8] = b"{123412345123}\0";
+        // create_lobby();
+        let test = ServerEntry {
+            magic: 0xceba,
+            version: 0x101,
+            port: 0,
+            max_players: 0x7fff,
+            num_players: 0x7fff,
+            flags: 0xff,
+            name: NAME,
+            mode: MODE,
+            map: MAP,
+            _pad: 0,
+        };
+        on_net_browse_callback(ADDR.as_ptr(), test.port as u32, &test, 0);
+    }
+    original(buffer, size);
+    return;
+}
 
 #[sml_hook(0x192f90, C)]
 fn preload_library(name: CStrDisp, path: CStrDisp) {

@@ -302,8 +302,8 @@ static CURRENT_FILE: Mutex<String> = Mutex::new(String::new());
 fn rva<T>(addr: usize) -> *mut T {
     unsafe {
         let hmod: HMODULE = GetModuleHandleW(None).expect("GetModuleHandleW in rva");
-        let ptr = hmod.0 as *mut T;
-        ptr.byte_add(addr)
+        let ptr = hmod.0 as *mut ();
+        std::mem::transmute(ptr.byte_add(addr))
     }
 }
 
@@ -558,18 +558,6 @@ fn pre_oep() {
     let lua = S_LUA.read();
     lua.run_file("init.lua").unwrap();
     gui::spawn();
-}
-
-extern "C" fn on_lobby_created(param: *mut c_void) {
-    use steamworks::*;
-    if param.is_null() {
-        return;
-    }
-    let event = unsafe { &*(param as *const LobbyCreated_t) };
-    dbg!(
-        event.m_eResult,
-        event.m_ulSteamIDLobby,
-    );
 }
 
 use steamworks::CSteamID;

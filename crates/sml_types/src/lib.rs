@@ -44,6 +44,20 @@ impl<T: Debug> Debug for Ptr<T> {
 #[derive(Copy, Clone, Default)]
 pub struct CStrDisp(*const c_char);
 
+impl std::ops::DerefMut for CStrDisp {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.0
+    }
+}
+
+impl Deref for CStrDisp {
+    type Target = *const c_char;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
 impl CStrDisp {
     pub fn get(&self) -> Option<&CStr> {
         unsafe { (!self.0.is_null()).then(|| CStr::from_ptr(self.0)) }
