@@ -3,9 +3,7 @@ use anyhow::anyhow;
 use bytemuck::{Pod, Zeroable};
 use encoding::{DecoderTrap, EncoderTrap, Encoding, all::WINDOWS_1252};
 use rhexdump::rhexdump;
-use steam::STEAM;
 use sml_types::{CStrDisp, python::PyObject};
-use steamworks::{LobbyMatchList_t, rust_callback_create};
 use std::{
     cell::LazyCell,
     ffi::{CStr, CString, c_char, c_int},
@@ -16,6 +14,8 @@ use std::{
     },
     time::Instant,
 };
+use steam::STEAM;
+use steamworks::{CSteamAPIContext, LobbyMatchList_t, rust_callback_create};
 use tracing::info;
 use windows::{Win32::Foundation::HWND, core::imp::HANDLE};
 
@@ -94,7 +94,10 @@ extern "C" fn on_lobby_created(param: *mut c_void) {
         };
         let data = &SERVER_ENTRY.read();
         let entry: &ServerEntry = data;
-        let raw_data: String = bytemuck::bytes_of(entry).iter().map(|v| format!("{v:02x}")).collect();
+        let raw_data: String = bytemuck::bytes_of(entry)
+            .iter()
+            .map(|v| format!("{v:02x}"))
+            .collect();
         let raw_data = CString::from_str(&raw_data).unwrap();
         let host_steam_id = CString::from_str(&format!("{}", st.me)).unwrap();
         dbg!(unsafe {
@@ -124,18 +127,9 @@ unsafe fn init_steam(flag: u8) -> bool {
     if !ret {
         return ret;
     }
-
-    let st = &*steam::STEAM;
-    let callback = rust_callback_create(
-        size_of::<LobbyCreated_t>() as i32,
-        false,
-        Some(on_lobby_created),
-    );
-    if callback.is_null() {
-        error!("Failed to allocate callback")
-    }
-    st.api
-        .SteamAPI_RegisterCallback(callback, LobbyCreated_t_k_iCallback.0);
+    let ctx = rva::<CSteamAPIContext>(0x428a30).as_ref().unwrap();
+    dbg!(ctx);
+    // Additional callbacks
     return ret;
 }
 
@@ -438,17 +432,19 @@ const fn fixed_bytes<const N: usize>(s: &str) -> [u8; N] {
 
 use libc::sockaddr;
 // TODO:
-// - Create Steam Lobby when hosting game
-// - Listen to lobby events
-// - handle networking stuff™
-// - virtual IPs 240.0.0.0/24
+// - [x] Create Steam Lobby when hosting game
+// - [x] Listen to lobby events
+// - [ ] query and show lobbies
+// - [ ] handle join request
+// - [ ] handle P2P networking stuff™
+// - [ ] virtual IPs 240.0.0.0/24
 
 static SERVER_ENTRY: RwLock<ServerEntry> = RwLock::new(unsafe { std::mem::zeroed() });
 
 #[sml_hook(0x20c800, thiscall)]
 #[instrument(ret)]
 fn load_level(this: *const (), level_path: CStrDisp) {
-    use steamworks::ELobbyType;
+    use steamworks::{ELobbyType, LobbyCreated_t};
     original(this, level_path);
     let net_flags = this.byte_add(0x30).cast::<u32>().read();
     if net_flags & 2 == 0 {
@@ -461,14 +457,20 @@ fn load_level(this: *const (), level_path: CStrDisp) {
     let server_entry = &SERVER_ENTRY;
     let mut shared_entry = server_entry.write();
     *shared_entry = entry;
-    let steam = &*STEAM;
-    unsafe {
-        dbg!(steam.api.SteamAPI_ISteamMatchmaking_CreateLobby(
-            steam.mm,
-            ELobbyType::k_ELobbyTypePublic,
-            entry.max_players.into()
-        ))
-    };
+    let st = &*STEAM;
+    let call = st.api.SteamAPI_ISteamMatchmaking_CreateLobby(
+        st.mm as _,
+        ELobbyType::k_ELobbyTypePublic,
+        entry.max_players.into(),
+    );
+    let cb = rust_callback_create(
+        size_of::<LobbyCreated_t>() as i32,
+        false,
+        Some(on_lobby_created),
+    );
+    if !cb.is_null() {
+        st.api.SteamAPI_RegisterCallResult(cb, call);
+    }
     return;
 }
 
@@ -486,17 +488,23 @@ extern "C" fn on_lobby_list(param: *mut c_void) {
     let event = unsafe { &*(param as *const LobbyMatchList_t) };
     dbg!(event.m_nLobbiesMatching);
     for i in 0..event.m_nLobbiesMatching {
-        let lobby = unsafe { st.api.SteamAPI_ISteamMatchmaking_GetLobbyByIndex(st.mm, i as c_int) };
+        let lobby = unsafe {
+            st.api
+                .SteamAPI_ISteamMatchmaking_GetLobbyByIndex(st.mm, i as i32)
+        };
+        // TODO: get lobby data, inject server entries, on resolve+connect: return "fake" IP, set up steam P2P
+        // st.api.SteamAPI_ISteamMatchmaking_GetLobbyDataByIndex(instancePtr, steamIDLobby, iLobbyData, pchKey, cchKeyBufferSize, pchValue, cchValueBufferSize)
         dbg!(lobby);
     }
-
 }
 
 #[sml_hook(0x18e3c0, C)]
 fn init_net_browser(port: u32, host: CStrDisp) -> u32 {
     DID_SERVERS.store(false, std::sync::atomic::Ordering::Relaxed);
     let steam = &*STEAM;
-    let call_t = steam.api.SteamAPI_ISteamMatchmaking_RequestLobbyList(steam.mm);
+    let call_t = steam
+        .api
+        .SteamAPI_ISteamMatchmaking_RequestLobbyList(steam.mm);
     let callback = rust_callback_create(
         size_of::<LobbyMatchList_t>() as i32,
         false,
@@ -512,14 +520,14 @@ static DID_SERVERS: AtomicBool = AtomicBool::new(false);
 fn recv_pkt(buffer: *mut u8, size: *mut isize) {
     // let net_mode = rva::<NetMode>(0x466a60).read();
     // if net_mode == NetMode::Browse && !DID_SERVERS.swap(true, std::sync::atomic::Ordering::Relaxed)
-    // { 
+    // {
     //     type OnNetBrowseCallback =
     //         unsafe extern "C" fn(addr: *const u8, port: u32, entry: *const ServerEntry, ping: u32);
     //     let on_net_browse_callback: OnNetBrowseCallback = std::mem::transmute(rva::<()>(0x18e460));
     //     const NAME: [u8; 32] = fixed_bytes("[Steam] Test Server :)");
     //     const MODE: [u8; 16] = fixed_bytes("FlagHunt");
     //     const MAP: [u8; 32] = fixed_bytes("FZ");
-    //     const ADDR: &[u8] = b"{123412345123}\0";
+    //     const ADDR: &[u8] = b"{STEAM_ID}\0";
     //     // create_lobby();
     //     let test = ServerEntry {
     //         magic: 0xceba,

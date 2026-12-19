@@ -8,7 +8,7 @@ use pelite::{
     pe32::PeView,
 };
 use retour::RawDetour;
-use sml_types::{CStrDisp, ScrapModLoaderFFI, python::PyObject};
+use sml_types::{Addressable, CStrDisp, PackedHandles, ScrapModLoaderFFI, python::PyObject};
 use std::{
     collections::HashMap,
     ffi::{CStr, CString, c_char},
@@ -230,9 +230,29 @@ impl LuaState {
         )?;
         env.set("scan", lua.create_function(Self::lua_scan)?)?;
         env.set("patch_python", lua.create_function(Self::lua_patch_python)?)?;
+        env.set(
+            "loaded_packed",
+            lua.create_function(Self::lua_loaded_packed)?,
+        )?;
         println!("{env:#?}");
         lua.set_app_data(EnvStore(env.clone()));
         Ok(LuaState { lua, env })
+    }
+
+    fn lua_loaded_packed(lua: &Lua, _: ()) -> LuaResult<Vec<String>> {
+        let handles = unsafe {
+            rva::<PackedHandles>(PackedHandles::RVA)
+                .as_ref()
+                .expect("Pointer should not be null")
+        };
+        let file_names: Vec<String> = handles
+            .handles
+            .iter()
+            .take(handles.num_open as usize)
+            .filter_map(|h| h.filename.get())
+            .map(|s| s.to_string_lossy().into_owned())
+            .collect();
+        Ok(file_names)
     }
 
     fn lua_scan(lua: &Lua, pat: String) -> LuaResult<Vec<Vec<u32>>> {
