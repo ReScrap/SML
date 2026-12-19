@@ -7,14 +7,23 @@ pub(crate) struct SteamClient {
     pub api: SteamApi,
     pub pipe: u32,
     pub client: isize,
-    pub mm: *mut ISteamMatchmaking,
-    pub net: *mut ISteamNetworking,
-    pub user: *mut ISteamUser,
+    pub mm: isize,
+    pub net: isize,
+    pub user: isize,
     pub me: u64,
 }
 
 unsafe impl Sync for SteamClient {}
 unsafe impl Send for SteamClient {}
+
+pub(crate) fn steam_id(id: u64) -> CSteamID {
+    unsafe { std::mem::transmute::<u64, CSteamID>(id) }
+}
+
+pub(crate) fn steam_id64(id: CSteamID) -> u64 {
+    unsafe { std::mem::transmute::<CSteamID, u64>(id) }
+}
+
 
 #[allow(clippy::missing_safety_doc)]
 unsafe extern "C" fn msg_hook(severity: std::ffi::c_int, msg: *const std::ffi::c_char) {
@@ -52,9 +61,9 @@ pub(crate) static STEAM: LazyLock<SteamClient> = LazyLock::new(|| unsafe {
         api,
         pipe,
         client,
-        mm,
-        net,
-        user: suser,
+        mm: mm.addr() as isize,
+        net: net.addr() as isize,
+        user: suser.addr() as isize,
         me
     }
 });

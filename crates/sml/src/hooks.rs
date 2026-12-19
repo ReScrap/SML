@@ -3,7 +3,9 @@ use anyhow::anyhow;
 use bytemuck::{Pod, Zeroable};
 use encoding::{DecoderTrap, EncoderTrap, Encoding, all::WINDOWS_1252};
 use rhexdump::rhexdump;
+use steam::STEAM;
 use sml_types::{CStrDisp, python::PyObject};
+use steamworks::{LobbyMatchList_t, rust_callback_create};
 use std::{
     cell::LazyCell,
     ffi::{CStr, CString, c_char, c_int},
@@ -94,12 +96,21 @@ extern "C" fn on_lobby_created(param: *mut c_void) {
         let entry: &ServerEntry = data;
         let raw_data: String = bytemuck::bytes_of(entry).iter().map(|v| format!("{v:02x}")).collect();
         let raw_data = CString::from_str(&raw_data).unwrap();
+        let host_steam_id = CString::from_str(&format!("{}", st.me)).unwrap();
         dbg!(unsafe {
             st.api.SteamAPI_ISteamMatchmaking_SetLobbyData(
                 st.mm as _,
                 lobby_id,
                 c"_server_entry".as_ptr(),
                 raw_data.as_ptr(),
+            )
+        });
+        dbg!(unsafe {
+            st.api.SteamAPI_ISteamMatchmaking_SetLobbyData(
+                st.mm as _,
+                lobby_id,
+                c"_host".as_ptr(),
+                host_steam_id.as_ptr(),
             )
         });
     }
@@ -437,7 +448,6 @@ static SERVER_ENTRY: RwLock<ServerEntry> = RwLock::new(unsafe { std::mem::zeroed
 #[sml_hook(0x20c800, thiscall)]
 #[instrument(ret)]
 fn load_level(this: *const (), level_path: CStrDisp) {
-    use steam::STEAM;
     use steamworks::ELobbyType;
     original(this, level_path);
     let net_flags = this.byte_add(0x30).cast::<u32>().read();
@@ -454,7 +464,7 @@ fn load_level(this: *const (), level_path: CStrDisp) {
     let steam = &*STEAM;
     unsafe {
         dbg!(steam.api.SteamAPI_ISteamMatchmaking_CreateLobby(
-            steam.mm.addr() as isize,
+            steam.mm,
             ELobbyType::k_ELobbyTypePublic,
             entry.max_players.into()
         ))
@@ -471,9 +481,28 @@ enum NetMode {
     Browse,
 }
 
+extern "C" fn on_lobby_list(param: *mut c_void) {
+    let st = &*STEAM;
+    let event = unsafe { &*(param as *const LobbyMatchList_t) };
+    dbg!(event.m_nLobbiesMatching);
+    for i in 0..event.m_nLobbiesMatching {
+        let lobby = unsafe { st.api.SteamAPI_ISteamMatchmaking_GetLobbyByIndex(st.mm, i as c_int) };
+        dbg!(lobby);
+    }
+
+}
+
 #[sml_hook(0x18e3c0, C)]
 fn init_net_browser(port: u32, host: CStrDisp) -> u32 {
     DID_SERVERS.store(false, std::sync::atomic::Ordering::Relaxed);
+    let steam = &*STEAM;
+    let call_t = steam.api.SteamAPI_ISteamMatchmaking_RequestLobbyList(steam.mm);
+    let callback = rust_callback_create(
+        size_of::<LobbyMatchList_t>() as i32,
+        false,
+        Some(on_lobby_list),
+    );
+    steam.api.SteamAPI_RegisterCallResult(callback, call_t);
     original(port, host)
 }
 
@@ -481,31 +510,31 @@ static DID_SERVERS: AtomicBool = AtomicBool::new(false);
 
 #[sml_hook(0x18f890, C)]
 fn recv_pkt(buffer: *mut u8, size: *mut isize) {
-    let net_mode = rva::<NetMode>(0x466a60).read();
-    if net_mode == NetMode::Browse && !DID_SERVERS.swap(true, std::sync::atomic::Ordering::Relaxed)
-    {
-        type OnNetBrowseCallback =
-            unsafe extern "C" fn(addr: *const u8, port: u32, entry: *const ServerEntry, ping: u32);
-        let on_net_browse_callback: OnNetBrowseCallback = std::mem::transmute(rva::<()>(0x18e460));
-        const NAME: [u8; 32] = fixed_bytes("[Steam] Test Server :)");
-        const MODE: [u8; 16] = fixed_bytes("FlagHunt");
-        const MAP: [u8; 32] = fixed_bytes("FZ");
-        const ADDR: &[u8] = b"{123412345123}\0";
-        // create_lobby();
-        let test = ServerEntry {
-            magic: 0xceba,
-            version: 0x101,
-            port: 0,
-            max_players: 0x7fff,
-            num_players: 0x7fff,
-            flags: 0xff,
-            name: NAME,
-            mode: MODE,
-            map: MAP,
-            _pad: 0,
-        };
-        on_net_browse_callback(ADDR.as_ptr(), test.port as u32, &test, 0);
-    }
+    // let net_mode = rva::<NetMode>(0x466a60).read();
+    // if net_mode == NetMode::Browse && !DID_SERVERS.swap(true, std::sync::atomic::Ordering::Relaxed)
+    // { 
+    //     type OnNetBrowseCallback =
+    //         unsafe extern "C" fn(addr: *const u8, port: u32, entry: *const ServerEntry, ping: u32);
+    //     let on_net_browse_callback: OnNetBrowseCallback = std::mem::transmute(rva::<()>(0x18e460));
+    //     const NAME: [u8; 32] = fixed_bytes("[Steam] Test Server :)");
+    //     const MODE: [u8; 16] = fixed_bytes("FlagHunt");
+    //     const MAP: [u8; 32] = fixed_bytes("FZ");
+    //     const ADDR: &[u8] = b"{123412345123}\0";
+    //     // create_lobby();
+    //     let test = ServerEntry {
+    //         magic: 0xceba,
+    //         version: 0x101,
+    //         port: 0,
+    //         max_players: 0x7fff,
+    //         num_players: 0x7fff,
+    //         flags: 0xff,
+    //         name: NAME,
+    //         mode: MODE,
+    //         map: MAP,
+    //         _pad: 0,
+    //     };
+    //     on_net_browse_callback(ADDR.as_ptr(), test.port as u32, &test, 0);
+    // }
     original(buffer, size);
     return;
 }

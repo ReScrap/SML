@@ -302,8 +302,8 @@ static CURRENT_FILE: Mutex<String> = Mutex::new(String::new());
 fn rva<T>(addr: usize) -> *mut T {
     unsafe {
         let hmod: HMODULE = GetModuleHandleW(None).expect("GetModuleHandleW in rva");
-        let ptr = hmod.0 as *mut ();
-        std::mem::transmute(ptr.byte_add(addr))
+        let ptr = hmod.0 as *mut T;
+        ptr.byte_add(addr)
     }
 }
 
@@ -560,69 +560,6 @@ fn pre_oep() {
     gui::spawn();
 }
 
-use steamworks::CSteamID;
-
-fn steam_id(id: u64) -> CSteamID {
-    unsafe { std::mem::transmute::<u64, CSteamID>(id) }
-}
-
-fn steam_id64(id: CSteamID) -> u64 {
-    unsafe { std::mem::transmute::<CSteamID, u64>(id) }
-}
-
-#[unsafe(no_mangle)]
-#[allow(clippy::missing_safety_doc)]
-pub unsafe extern "C" fn cmd_steam(_sml: *const ScrapModLoaderFFI, args: *mut c_char) -> bool {
-    let res: Result<()> = (|| unsafe {
-        use steamworks::*;
-        let st = &steam::STEAM;
-        let steamid = CSteamID {
-            m_steamid: CSteamID_SteamID_t {
-                m_unAll64Bits: format!("{}", CStrDisp::from_ptr(args))
-                    .parse()
-                    .unwrap_or_else(|e| {
-                        warn!("Failed to parse SteamID64: {e}, defaulting to loopback");
-                        st.me
-                    }),
-            },
-        };
-        let data = b"Hello World!";
-        let res = st.api.SteamAPI_ISteamNetworking_SendP2PPacket(
-            st.net as isize,
-            steamid,
-            data.as_ptr().cast(),
-            data.len().try_into()?,
-            EP2PSend::k_EP2PSendReliable,
-            0,
-        );
-        dbg!(res);
-        for _ in 0..100 {
-            let mut size = 0;
-            if st.api.SteamAPI_ISteamNetworking_IsP2PPacketAvailable(st.net as _, &mut size, 0) {
-                let mut data = vec![0u8; size as usize];
-                let mut bytes_read = 0u32;
-                let mut sender = 0u64;
-                let success = st.api.SteamAPI_ISteamNetworking_ReadP2PPacket(
-                    st.net as _,
-                    data.as_mut_ptr().cast(),
-                    size,
-                    &mut bytes_read,
-                    ((&mut sender) as *mut u64) as *mut CSteamID,
-                    0,
-                );
-                if success {
-                    dbg!(data);
-                    dbg!(sender);
-                    dbg!(bytes_read);
-                    break;
-                }
-            };
-            std::thread::sleep(Duration::from_millis(100));
-        }
-        Ok(())
-    })();
-    return dbg!(res).is_ok();
-}
 
 #[unsafe(no_mangle)]
 unsafe extern "C" fn init() {
